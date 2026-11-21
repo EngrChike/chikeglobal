@@ -175,7 +175,7 @@ export default function AdminApp({ currentUser, supabase }) {
     e.preventDefault();
     const parsedAmount = parseFloat(expenseAmount);
     if (!expenseTitle.trim() || isNaN(parsedAmount) || parsedAmount <= 0) {
-      alert("Please enter a valid expense title and an amount greater than #0.");
+      alert("Please enter a valid expense title and an amount greater than CFA 0.");
       return;
     }
 
@@ -424,7 +424,7 @@ export default function AdminApp({ currentUser, supabase }) {
   const formatMoney = (amount) => {
     if (!showFinancials) return '******';
     const numeric = Number(amount) || 0;
-    const prefix = numeric < 0 ? '-#' : '#';
+    const prefix = numeric < 0 ? '-CFA ' : 'CFA ';
     return `${prefix}${Math.abs(numeric).toLocaleString()}`;
   };
 
@@ -1286,7 +1286,7 @@ export default function AdminApp({ currentUser, supabase }) {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[10px] font-black uppercase text-slate-400 mb-1">Amount (#)</label>
+                      <label className="block text-[10px] font-black uppercase text-slate-400 mb-1">Amount (CFA)</label>
                       <input
                         type="number"
                         step="0.01"
@@ -1555,7 +1555,7 @@ export default function AdminApp({ currentUser, supabase }) {
                         </div>
                         <div className="flex items-center justify-between pt-3 border-t border-slate-100">
                           <span className="text-[10px] text-slate-400 uppercase font-mono font-bold">Ref: {product.batch_reference || 'N/A'}</span>
-                          <span className="text-sm font-black text-emerald-600">#{(product.price || 0).toLocaleString()}</span>
+                          <span className="text-sm font-black text-emerald-600">CFA {(product.price || 0).toLocaleString()}</span>
                         </div>
                       </div>
                     </div>
