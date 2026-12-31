@@ -1,5 +1,11 @@
-﻿import React from 'react';
+﻿import React, { useEffect } from 'react';
 import { Layers, ArrowRightLeft, X, Pencil, Archive, ReceiptText, Trash2 } from 'lucide-react';
+
+// Helper to cleanly parse decimal quantities (0.5, 1.5, 6.5, etc.) without float errors
+const parseQty = (val) => {
+  const num = parseFloat(val);
+  return isNaN(num) ? 0 : Math.round(num * 100) / 100;
+};
 
 export default function InventoryManagement({
   branches = [],
@@ -33,11 +39,76 @@ export default function InventoryManagement({
   handleUpdateStockVolume,
   handleStartEditProduct,
   handleArchiveProduct,
-  supabase,                    // 👈 Receives Supabase client from AdminApp
-  verifyAdminPinBeforeAction,  // 👈 Receives Admin PIN modal trigger from AdminApp
+  supabase,                    // Receives Supabase client from AdminApp
+  verifyAdminPinBeforeAction,  // Receives Admin PIN modal trigger from AdminApp
   fetchProducts,               // Optional fallback refresher
   setProducts                  // Optional state updater
 }) {
+
+  // Real-time Supabase sync for products so updates appear immediately without refreshing
+  useEffect(() => {
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel('inventory-management-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => {
+        if (fetchProducts) {
+          fetchProducts();
+        }
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [supabase, fetchProducts]);
+
+  // Inline stock update that also increases initial_quantity when restocking
+  // so Total Asset Cost & Expected Revenue update immediately
+  const handleInlineStockChange = async (product, rawValue) => {
+    const newQty = Math.max(0, parseQty(rawValue));
+    const oldQty = parseQty(product.quantity);
+    const delta = parseQty(newQty - oldQty);
+
+    const currentInitial =
+      product.initial_quantity !== undefined &&
+      product.initial_quantity !== null &&
+      product.initial_quantity !== ''
+        ? parseQty(product.initial_quantity)
+        : oldQty;
+
+    const nextInitial = delta > 0 ? parseQty(currentInitial + delta) : currentInitial;
+
+    // Immediately reflect in local UI state if setProducts is available
+    if (setProducts) {
+      setProducts((prev) =>
+        prev.map((p) =>
+          String(p.id) === String(product.id)
+            ? {
+                ...p,
+                quantity: newQty,
+                initial_quantity: nextInitial,
+                stock_status: newQty > 0
+              }
+            : p
+        )
+      );
+    }
+
+    // Call parent handler (which persists to Supabase)
+    if (handleUpdateStockVolume) {
+      await handleUpdateStockVolume(product.id, newQty);
+    } else if (supabase) {
+      await supabase
+        .from('products')
+        .update({
+          quantity: newQty,
+          initial_quantity: nextInitial,
+          stock_status: newQty > 0
+        })
+        .eq('id', product.id);
+    }
+  };
 
   // Secure Product Deletion Handler with Admin PIN & Immediate State Deduction
   const handleDeleteProduct = async (product) => {
@@ -46,24 +117,28 @@ export default function InventoryManagement({
       if (!authorized) return;
     }
 
-    if (!window.confirm(`Êtes-vous sûr de vouloir supprimer définitivement "${product.name}" ? Cette action est irréversible et déduira le stock immédiatement.`)) {
+    if (
+      !window.confirm(
+        `Êtes-vous sûr de vouloir supprimer définitivement "${product.name}" ? Cette action est irréversible et déduira le stock immédiatement.`
+      )
+    ) {
       return;
     }
 
     try {
-      if (!supabase) throw new Error("Client Supabase non initialisé.");
+      if (!supabase) throw new Error('Client Supabase non initialisé.');
 
       const { error } = await supabase.from('products').delete().eq('id', product.id);
       if (error) throw error;
 
       // Immediate local state deduction / removal
       if (setProducts) {
-        setProducts(prev => prev.filter(p => String(p.id) !== String(product.id)));
+        setProducts((prev) => prev.filter((p) => String(p.id) !== String(product.id)));
       } else if (fetchProducts) {
         await fetchProducts();
       }
 
-      alert("Produit supprimé avec succès et stock mis à jour !");
+      alert('Produit supprimé avec succès et stock mis à jour !');
     } catch (err) {
       alert(`Erreur lors de la suppression : ${err.message}`);
     }
@@ -84,7 +159,7 @@ export default function InventoryManagement({
             </p>
           </div>
           {editingProduct && (
-            <button onClick={handleCancelEditProduct} className="text-gray-400 hover:text-red-500 text-xs flex font-medium">
+            <button onClick={handleCancelEditProduct} className="text-gray-400 hover:text-red-500 text-xs flex font-medium cursor-pointer">
               <X className="w-4 h-4 mr-1" /> Annuler
             </button>
           )}
@@ -95,16 +170,16 @@ export default function InventoryManagement({
             <label className="text-xs font-semibold text-gray-600 mb-1.5 block">Espace d'Affectation</label>
             <select 
               value={productBranch || ''} 
-              onChange={e => setProductBranch(e.target.value)} 
+              onChange={(e) => setProductBranch(e.target.value)} 
               className="w-full border border-gray-300 p-3 text-sm rounded-lg bg-gray-50 font-bold text-gray-900 focus:ring-2 focus:ring-[#0f172a] outline-none" 
             >
               <option value="">🏢 QG Stock Principal (Dépôt Central)</option>
-              {branches.map(b => (
+              {branches.map((b) => (
                 <option key={b.id} value={b.id}>🏪 {b.name}</option>
               ))}
             </select>
             <p className="text-[10px] text-indigo-600 mt-1 font-medium">
-              * Sélectionner QG pour la gestion comptable centralisée.
+              - Sélectionner QG pour la gestion comptable centralisée.
             </p>
           </div>
 
@@ -114,7 +189,7 @@ export default function InventoryManagement({
               type="text" 
               placeholder="Ex: Crème Hydratante Gold" 
               value={name} 
-              onChange={e => setName(e.target.value)} 
+              onChange={(e) => setName(e.target.value)} 
               className="w-full border border-gray-300 p-3 text-sm rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none" 
               required 
             />
@@ -126,7 +201,7 @@ export default function InventoryManagement({
               type="text" 
               placeholder="Ex: LOT-2026-001" 
               value={batch} 
-              onChange={e => setBatch(e.target.value)} 
+              onChange={(e) => setBatch(e.target.value)} 
               className="w-full border border-gray-300 p-3 text-sm rounded-lg uppercase focus:ring-2 focus:ring-[#0f172a] outline-none font-medium" 
               required 
             />
@@ -139,7 +214,7 @@ export default function InventoryManagement({
                 type="number" 
                 placeholder="0"
                 value={costPrice} 
-                onChange={e => setCostPrice(e.target.value)} 
+                onChange={(e) => setCostPrice(e.target.value)} 
                 className="w-full border border-gray-300 p-3 text-sm rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none" 
                 required 
               />
@@ -150,7 +225,7 @@ export default function InventoryManagement({
                 type="number" 
                 placeholder="0"
                 value={price} 
-                onChange={e => setPrice(e.target.value)} 
+                onChange={(e) => setPrice(e.target.value)} 
                 className="w-full border border-gray-300 p-3 text-sm rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none" 
                 required 
               />
@@ -161,20 +236,24 @@ export default function InventoryManagement({
             <div>
               <label className="text-xs font-semibold text-gray-600 block mb-1.5">Quantité Initiale</label>
               <input 
-                type="number" 
+                type="number"
+                step="0.5"
+                min="0"
                 placeholder="0"
                 value={initialQuantity} 
-                onChange={e => setInitialQuantity(e.target.value)} 
+                onChange={(e) => setInitialQuantity(e.target.value)} 
                 className="w-full border border-gray-300 p-3 text-sm rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none" 
               />
             </div>
             <div>
               <label className="text-xs font-semibold text-gray-600 block mb-1.5">Stock Actuel</label>
               <input 
-                type="number" 
+                type="number"
+                step="0.5"
+                min="0"
                 placeholder="0"
                 value={quantity} 
-                onChange={e => setQuantity(e.target.value)} 
+                onChange={(e) => setQuantity(e.target.value)} 
                 className="w-full border border-gray-300 p-3 text-sm rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none font-bold" 
                 required 
               />
@@ -186,7 +265,7 @@ export default function InventoryManagement({
             <input 
               type="file" 
               accept="image/*" 
-              onChange={e => setImageFile(e.target.files[0])} 
+              onChange={(e) => setImageFile(e.target.files[0])} 
               className="w-full text-xs text-gray-500 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-gray-100 file:text-gray-700 hover:file:bg-gray-200 cursor-pointer" 
             />
           </div>
@@ -194,7 +273,7 @@ export default function InventoryManagement({
           <button 
             type="submit" 
             disabled={uploading} 
-            className="w-full bg-[#0f172a] hover:bg-gray-800 disabled:opacity-50 text-white text-sm py-3 rounded-lg font-bold transition-colors shadow-sm"
+            className="w-full bg-[#0f172a] hover:bg-gray-800 disabled:opacity-50 text-white text-sm py-3 rounded-lg font-bold transition-colors shadow-sm cursor-pointer"
           >
             {uploading ? 'Enregistrement...' : editingProduct ? 'Mettre à jour le Produit' : 'Enregistrer dans le Stock QG'}
           </button>
@@ -239,10 +318,10 @@ export default function InventoryManagement({
             </button>
             <select 
               value={selectedBatchFilter} 
-              onChange={e => setSelectedBatchFilter(e.target.value)} 
+              onChange={(e) => setSelectedBatchFilter(e.target.value)} 
               className="border border-gray-300 px-3 py-2 text-xs rounded-lg bg-white font-semibold focus:ring-2 focus:ring-[#0f172a] outline-none cursor-pointer"
             >
-              {uniqueBatches.map(b => <option key={b} value={b}>{b}</option>)}
+              {uniqueBatches.map((b) => <option key={b} value={b}>{b}</option>)}
             </select>
           </div>
         </div>
@@ -266,9 +345,9 @@ export default function InventoryManagement({
                   </td>
                 </tr>
               ) : (
-                filteredProducts.map(p => {
+                filteredProducts.map((p) => {
                   const isHQ = !p.branch_id;
-                  const branchObj = branches.find(b => b.id === p.branch_id);
+                  const branchObj = branches.find((b) => b.id === p.branch_id);
 
                   return (
                     <tr key={p.id} className={`${p.is_archived ? 'opacity-50 bg-gray-50' : 'bg-white hover:bg-gray-50/80'} transition-colors`}>
@@ -292,9 +371,11 @@ export default function InventoryManagement({
                       </td>
                       <td className="p-3.5 text-center">
                         <input 
-                          type="number" 
+                          type="number"
+                          step="0.5"
+                          min="0"
                           value={p.quantity} 
-                          onChange={(e) => handleUpdateStockVolume(p.id, e.target.value)} 
+                          onChange={(e) => handleInlineStockChange(p, e.target.value)} 
                           className="w-16 border border-gray-300 text-center p-1.5 rounded-lg font-black text-gray-900 focus:ring-2 focus:ring-indigo-600 outline-none" 
                         />
                       </td>

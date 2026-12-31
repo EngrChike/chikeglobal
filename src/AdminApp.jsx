@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Boxes, 
   UsersRound, 
@@ -40,7 +40,25 @@ const EXPENSE_CATEGORIES = [
 export default function AdminApp({ currentUser, supabase }) {
   const isAdmin = currentUser?.role === 'admin';
   
-  const [activeTab, setActiveTab] = useState(isAdmin ? 'inventory' : 'customers'); 
+  // Persist active tab across refreshes
+  const [activeTab, setActiveTab] = useState(() => {
+    const saved = localStorage.getItem('donchike_admin_active_tab');
+    if (saved) {
+      if (!isAdmin && saved !== 'customers') return 'customers';
+      return saved;
+    }
+    return isAdmin ? 'inventory' : 'customers';
+  });
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem('donchike_current_user', JSON.stringify(currentUser));
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    localStorage.setItem('donchike_admin_active_tab', activeTab);
+  }, [activeTab]);
 
   // Global Data states
   const [products, setProducts] = useState([]);
@@ -71,11 +89,17 @@ export default function AdminApp({ currentUser, supabase }) {
   const [adminPinResolve, setAdminPinResolve] = useState(null);
   const [adminPinError, setAdminPinError] = useState('');
 
-  // Branch Context Filters & Critical Stock Filter State
-  const [viewingBranch, setViewingBranch] = useState(''); 
+  // Branch Context Filters & Critical Stock Filter State (persisted across refreshes)
+  const [viewingBranch, setViewingBranch] = useState(() => {
+    return localStorage.getItem('donchike_admin_viewing_branch') || '';
+  });
   const [selectedBatchFilter, setSelectedBatchFilter] = useState('ALL');
   const [showArchived, setShowArchived] = useState(false);
   const [showLowStockOnly, setShowLowStockOnly] = useState(false);
+
+  useEffect(() => {
+    localStorage.setItem('donchike_admin_viewing_branch', viewingBranch);
+  }, [viewingBranch]);
 
   // Storefront Specific Branch Filter State
   const [storefrontBranch, setStorefrontBranch] = useState(() => {
@@ -134,29 +158,7 @@ export default function AdminApp({ currentUser, supabase }) {
   // Determine active branch context
   const activeBranchId = isAdmin ? viewingBranch : (currentUser?.branch_id || '');
 
-  useEffect(() => {
-    fetchBranchesFromSupabase();
-    fetchProducts();
-    fetchCustomersFromSupabase();
-    fetchTransferLogs();
-    fetchExpensesFromSupabase();
-    if (isAdmin) {
-      fetchStaffFromSupabase();
-      fetchStoreSettings(); 
-    }
-  }, [isAdmin, activeTab]);
-
-  useEffect(() => {
-    if (viewingBranch !== 'ALL') {
-      setProductBranch(viewingBranch);
-      setExpenseBranchId(viewingBranch);
-    } else {
-      setProductBranch('');
-      setExpenseBranchId('');
-    }
-  }, [viewingBranch]);
-
-  const fetchExpensesFromSupabase = async () => {
+  const fetchExpensesFromSupabase = useCallback(async () => {
     try {
       const { data, error } = await supabase
         .from('expenses')
@@ -169,7 +171,243 @@ export default function AdminApp({ currentUser, supabase }) {
     } catch (err) {
       console.log("Expenses table optional initialization:", err);
     }
-  };
+  }, [supabase]);
+
+  const fetchStoreSettings = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('store_settings')
+        .select('active_branch')
+        .single();
+      
+      if (!error && data) {
+        setLiveStoreBranch(data.active_branch || '');
+      }
+    } catch (err) {
+      console.log("Store settings not configured (normal on first launch).");
+    }
+  }, [supabase]);
+
+  const fetchBranchesFromSupabase = useCallback(async () => {
+    try {
+      const { data, error } = await supabase.from('branches').select('*').order('created_at', { ascending: true });
+      if (!error && data) setBranches(data);
+    } catch (err) { console.error("Error branches:", err); }
+  }, [supabase]);
+
+  const fetchProducts = useCallback(async () => {
+    try {
+      const { data, error } = await supabase.from('products').select('*').order('created_at', { ascending: false });
+      if (!error && data) setProducts(data);
+    } catch (err) { console.error("Error products:", err); }
+  }, [supabase]);
+
+  // --- BULLETPROOF CUSTOMER & SALES FETCHING ---
+  const fetchCustomersFromSupabase = useCallback(async () => {
+    try {
+      const { data: cData } = await supabase.from('customers').select('*').order('created_at', { ascending: false });
+      let rawCustomers = cData || [];
+
+      let historyData = [];
+
+      const [res1, res2, res3] = await Promise.all([
+        supabase.from('customer_history').select('*'),
+        supabase.from('sales_ledger').select('*'),
+        supabase.from('sales').select('*')
+      ]);
+
+      if (res2.data && res2.data.length > 0) historyData = [...historyData, ...res2.data];
+      if (res1.data && res1.data.length > 0) historyData = [...historyData, ...res1.data];
+      if (res3.data && res3.data.length > 0) historyData = [...historyData, ...res3.data];
+
+      const uniqueHistoryMap = new Map();
+      historyData.forEach(item => {
+        if (item.id) uniqueHistoryMap.set(item.id, item);
+      });
+      historyData = Array.from(uniqueHistoryMap.values());
+
+      rawCustomers = rawCustomers.map(c => {
+        const cHist = historyData.filter(h => 
+          String(h.customer_id || h.customerId || h.client_id) === String(c.id)
+        );
+        return { ...c, customer_history: cHist };
+      });
+
+      const orphanSales = historyData.filter(h => !h.customer_id && !h.customerId && !h.client_id);
+      if (orphanSales.length > 0) {
+        rawCustomers.push({
+          id: 'virtual_global_client',
+          name: 'Direct Walk-in Sales',
+          phone: '',
+          branch_id: orphanSales[0].branch_id || null,
+          total_debt: 0,
+          customer_history: orphanSales
+        });
+      }
+
+      const formatted = rawCustomers.map(c => {
+        const rawHistory = c.customer_history || [];
+        const formattedHistory = rawHistory.map(h => {
+          let parsedItems = [];
+          if (h.items) {
+            if (typeof h.items === 'string') {
+              try { parsedItems = JSON.parse(h.items); } catch (e) { parsedItems = []; }
+            } else if (Array.isArray(h.items)) {
+              parsedItems = h.items;
+            }
+          }
+
+          const itemSum = parsedItems.reduce((acc, it) => {
+            const pr = parseFloat(it.price || it.unit_price || 0) || 0;
+            const qt = parseFloat(it.qty || it.quantity || 1) || 1;
+            return acc + (pr * qt);
+          }, 0);
+
+          const totalAmt = parseFloat(h.total_amount ?? h.total ?? h.amount ?? h.grand_total ?? itemSum) || itemSum;
+          const paidAmt = parseFloat(h.amount_paid ?? h.paid ?? h.paid_amount ?? 0) || 0;
+          let debtAmt = parseFloat(h.debt ?? h.balance ?? h.amount_due ?? 0) || 0;
+
+          if (debtAmt === 0 && totalAmt > paidAmt && paidAmt > 0) {
+            debtAmt = totalAmt - paidAmt;
+          }
+
+          return {
+            ...h,
+            id: h.id,
+            total: totalAmt,
+            total_amount: totalAmt,
+            amount_paid: paidAmt,
+            debt: debtAmt,
+            items: parsedItems,
+            productId: h.product_id || h.productId
+          };
+        }).sort((a, b) => b.id - a.id);
+
+        const directDebt = parseFloat(c.total_debt ?? c.totalDebt ?? c.debt ?? c.balance ?? 0) || 0;
+        const historyDebtSum = formattedHistory.reduce((acc, h) => acc + (parseFloat(h.debt) || 0), 0);
+
+        return {
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          branch_id: c.branch_id,
+          totalDebt: Math.max(directDebt, historyDebtSum),
+          history: formattedHistory
+        };
+      });
+
+      setCustomers(formatted);
+    } catch (err) { 
+      console.error("Error customers:", err.message); 
+    }
+  }, [supabase]);
+
+  const fetchStaffFromSupabase = useCallback(async () => {
+    try {
+      const { data, error } = await supabase.from('staff').select('*').order('created_at', { ascending: false });
+      if (!error && data) setStaffList(data);
+    } catch (err) { console.error("Error staff:", err); }
+  }, [supabase]);
+
+  const fetchTransferLogs = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('stock_transfers')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (!error && data) {
+        setTransferLogs(data);
+      }
+    } catch (err) {
+      console.log("Transfers history table optional initialization.");
+    }
+  }, [supabase]);
+
+  // Initial & tab-change fetch
+  useEffect(() => {
+    fetchBranchesFromSupabase();
+    fetchProducts();
+    fetchCustomersFromSupabase();
+    fetchTransferLogs();
+    fetchExpensesFromSupabase();
+    if (isAdmin) {
+      fetchStaffFromSupabase();
+      fetchStoreSettings(); 
+    }
+  }, [
+    isAdmin,
+    activeTab,
+    fetchBranchesFromSupabase,
+    fetchProducts,
+    fetchCustomersFromSupabase,
+    fetchTransferLogs,
+    fetchExpensesFromSupabase,
+    fetchStaffFromSupabase,
+    fetchStoreSettings
+  ]);
+
+  // REAL-TIME SUPABASE SUBSCRIPTION (Instant updates without page refresh)
+  useEffect(() => {
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel('admin-realtime-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => {
+        fetchProducts();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, () => {
+        fetchCustomersFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_history' }, () => {
+        fetchCustomersFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sales_ledger' }, () => {
+        fetchCustomersFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, () => {
+        fetchCustomersFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'expenses' }, () => {
+        fetchExpensesFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'branches' }, () => {
+        fetchBranchesFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_transfers' }, () => {
+        fetchTransferLogs();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'staff' }, () => {
+        if (isAdmin) fetchStaffFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'store_settings' }, () => {
+        if (isAdmin) fetchStoreSettings();
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [
+    supabase,
+    isAdmin,
+    fetchProducts,
+    fetchCustomersFromSupabase,
+    fetchExpensesFromSupabase,
+    fetchBranchesFromSupabase,
+    fetchTransferLogs,
+    fetchStaffFromSupabase,
+    fetchStoreSettings
+  ]);
+
+  useEffect(() => {
+    if (viewingBranch !== 'ALL') {
+      setProductBranch(viewingBranch);
+      setExpenseBranchId(viewingBranch);
+    } else {
+      setProductBranch('');
+      setExpenseBranchId('');
+    }
+  }, [viewingBranch]);
 
   const handleAddExpense = async (e) => {
     e.preventDefault();
@@ -230,21 +468,6 @@ export default function AdminApp({ currentUser, supabase }) {
     }
   };
 
-  const fetchStoreSettings = async () => {
-    try {
-      const { data, error } = await supabase
-        .from('store_settings')
-        .select('active_branch')
-        .single();
-      
-      if (!error && data) {
-        setLiveStoreBranch(data.active_branch || '');
-      }
-    } catch (err) {
-      console.log("Store settings not configured (normal on first launch).");
-    }
-  };
-
   const handleUpdateLiveBranch = async (newBranchId) => {
     if (!(await verifyAdminPinBeforeAction())) return;
     try {
@@ -259,141 +482,6 @@ export default function AdminApp({ currentUser, supabase }) {
       alert(`Success! The client app now displays stock from: ${branchDisplayName}`);
     } catch (err) {
       alert(`Error updating live branch: ${err.message}`);
-    }
-  };
-
-  const fetchBranchesFromSupabase = async () => {
-    try {
-      const { data, error } = await supabase.from('branches').select('*').order('created_at', { ascending: true });
-      if (!error && data) setBranches(data);
-    } catch (err) { console.error("Error branches:", err); }
-  };
-
-  const fetchProducts = async () => {
-    try {
-      const { data, error } = await supabase.from('products').select('*').order('created_at', { ascending: false });
-      if (!error && data) setProducts(data);
-    } catch (err) { console.error("Error products:", err); }
-  };
-
-  // --- BULLETPROOF CUSTOMER & SALES FETCHING ---
-  const fetchCustomersFromSupabase = async () => {
-    try {
-      const { data: cData } = await supabase.from('customers').select('*').order('created_at', { ascending: false });
-      let rawCustomers = cData || [];
-
-      let historyData = [];
-
-      const [res1, res2, res3] = await Promise.all([
-        supabase.from('customer_history').select('*'),
-        supabase.from('sales_ledger').select('*'),
-        supabase.from('sales').select('*')
-      ]);
-
-      if (res2.data && res2.data.length > 0) historyData = [...historyData, ...res2.data];
-      if (res1.data && res1.data.length > 0) historyData = [...historyData, ...res1.data];
-      if (res3.data && res3.data.length > 0) historyData = [...historyData, ...res3.data];
-
-      const uniqueHistoryMap = new Map();
-      historyData.forEach(item => {
-        if (item.id) uniqueHistoryMap.set(item.id, item);
-      });
-      historyData = Array.from(uniqueHistoryMap.values());
-
-      rawCustomers = rawCustomers.map(c => {
-        const cHist = historyData.filter(h => 
-          String(h.customer_id || h.customerId || h.client_id) === String(c.id)
-        );
-        return { ...c, customer_history: cHist };
-      });
-
-      const orphanSales = historyData.filter(h => !h.customer_id && !h.customerId && !h.client_id);
-      if (orphanSales.length > 0) {
-        rawCustomers.push({
-          id: 'virtual_global_client',
-          name: 'Direct Walk-in Sales',
-          phone: '',
-          branch_id: orphanSales[0].branch_id || null,
-          total_debt: 0,
-          customer_history: orphanSales
-        });
-      }
-
-      const formatted = rawCustomers.map(c => {
-        const rawHistory = c.customer_history || [];
-        const formattedHistory = rawHistory.map(h => {
-          let parsedItems = [];
-          if (h.items) {
-            if (typeof h.items === 'string') {
-              try { parsedItems = JSON.parse(h.items); } catch (e) { parsedItems = []; }
-            } else if (Array.isArray(h.items)) {
-              parsedItems = h.items;
-            }
-          }
-
-          const itemSum = parsedItems.reduce((acc, it) => {
-            const pr = parseFloat(it.price || it.unit_price || 0) || 0;
-            const qt = parseInt(it.qty || it.quantity || 1) || 1;
-            return acc + (pr * qt);
-          }, 0);
-
-          const totalAmt = parseFloat(h.total_amount ?? h.total ?? h.amount ?? h.grand_total ?? itemSum) || itemSum;
-          const paidAmt = parseFloat(h.amount_paid ?? h.paid ?? h.paid_amount ?? 0) || 0;
-          let debtAmt = parseFloat(h.debt ?? h.balance ?? h.amount_due ?? 0) || 0;
-
-          if (debtAmt === 0 && totalAmt > paidAmt && paidAmt > 0) {
-            debtAmt = totalAmt - paidAmt;
-          }
-
-          return {
-            ...h,
-            id: h.id,
-            total: totalAmt,
-            total_amount: totalAmt,
-            amount_paid: paidAmt,
-            debt: debtAmt,
-            items: parsedItems,
-            productId: h.product_id || h.productId
-          };
-        }).sort((a, b) => b.id - a.id);
-
-        const directDebt = parseFloat(c.total_debt ?? c.totalDebt ?? c.debt ?? c.balance ?? 0) || 0;
-        const historyDebtSum = formattedHistory.reduce((acc, h) => acc + (parseFloat(h.debt) || 0), 0);
-
-        return {
-          id: c.id,
-          name: c.name,
-          phone: c.phone,
-          branch_id: c.branch_id,
-          totalDebt: Math.max(directDebt, historyDebtSum),
-          history: formattedHistory
-        };
-      });
-
-      setCustomers(formatted);
-    } catch (err) { 
-      console.error("Error customers:", err.message); 
-    }
-  };
-
-  const fetchStaffFromSupabase = async () => {
-    try {
-      const { data, error } = await supabase.from('staff').select('*').order('created_at', { ascending: false });
-      if (!error && data) setStaffList(data);
-    } catch (err) { console.error("Error staff:", err); }
-  };
-
-  const fetchTransferLogs = async () => {
-    try {
-      const { data, error } = await supabase
-        .from('stock_transfers')
-        .select('*')
-        .order('created_at', { ascending: false });
-      if (!error && data) {
-        setTransferLogs(data);
-      }
-    } catch (err) {
-      console.log("Transfers history table optional initialization.");
     }
   };
 
@@ -554,8 +642,8 @@ export default function AdminApp({ currentUser, supabase }) {
         image_url = supabase.storage.from('product-images').getPublicUrl(fileName)?.data?.publicUrl || image_url;
       }
       
-      const parsedQty = parseInt(quantity) || 0;
-      const parsedInitQty = initialQuantity !== '' ? parseInt(initialQuantity) : (editingProduct ? editingProduct.initial_quantity : parsedQty);
+      const parsedQty = parseFloat(quantity) || 0;
+      const parsedInitQty = initialQuantity !== '' ? parseFloat(initialQuantity) : (editingProduct ? editingProduct.initial_quantity : parsedQty);
 
       const payload = { 
         name: name.trim(), 
@@ -788,9 +876,37 @@ export default function AdminApp({ currentUser, supabase }) {
   };
 
   const handleUpdateStockVolume = async (id, newVolume) => {
-    const parsedVolume = parseInt(newVolume) || 0;
-    await supabase.from('products').update({ quantity: parsedVolume, stock_status: parsedVolume > 0 }).eq('id', id);
-    setProducts(prev => prev.map(p => String(p.id) === String(id) ? { ...p, quantity: parsedVolume, stock_status: parsedVolume > 0 } : p));
+    const parsedVolume = Math.max(0, Math.round((parseFloat(newVolume) || 0) * 100) / 100);
+    const targetProduct = products.find((p) => String(p.id) === String(id));
+    if (!targetProduct) return;
+
+    const oldQty = parseFloat(targetProduct.quantity) || 0;
+    const delta = Math.round((parsedVolume - oldQty) * 100) / 100;
+
+    const currentInitial =
+      targetProduct.initial_quantity !== undefined &&
+      targetProduct.initial_quantity !== null &&
+      targetProduct.initial_quantity !== ''
+        ? parseFloat(targetProduct.initial_quantity) || 0
+        : oldQty;
+
+    // If stock was increased (restocked), add the difference to initial_quantity so Total Asset Cost & Expected Revenue update immediately
+    const nextInitial =
+      delta > 0
+        ? Math.round((currentInitial + delta) * 100) / 100
+        : currentInitial;
+
+    const updates = {
+      quantity: parsedVolume,
+      initial_quantity: nextInitial,
+      stock_status: parsedVolume > 0
+    };
+
+    await supabase.from('products').update(updates).eq('id', id);
+
+    setProducts((prev) =>
+      prev.map((p) => (String(p.id) === String(id) ? { ...p, ...updates } : p))
+    );
   };
 
   const handleArchiveProduct = async (id, archiveState = true) => {
@@ -815,7 +931,7 @@ export default function AdminApp({ currentUser, supabase }) {
   });
 
   // Critical stock threshold set to 0
-  const lowStockProducts = contextProducts.filter(p => !p.is_archived && (parseInt(p.quantity) || 0) <= 0);
+  const lowStockProducts = contextProducts.filter(p => !p.is_archived && (parseFloat(p.quantity) || 0) <= 0);
   const hasLowStock = lowStockProducts.length > 0;
 
   const totalSalesRevenue = contextCustomers.reduce((acc, c) => {
@@ -825,7 +941,7 @@ export default function AdminApp({ currentUser, supabase }) {
       if (rev === 0 && Array.isArray(h.items) && h.items.length > 0) {
         rev = h.items.reduce((iAcc, it) => {
           const itemPrice = parseFloat(it.price ?? it.unit_price ?? it.total ?? 0) || 0;
-          const itemQty = parseInt(it.qty ?? it.quantity ?? 1) || 1;
+          const itemQty = parseFloat(it.qty ?? it.quantity ?? 1) || 1;
           return iAcc + (itemPrice * itemQty);
         }, 0);
       }
@@ -845,7 +961,7 @@ export default function AdminApp({ currentUser, supabase }) {
           );
 
           const unitCost = parseFloat(it.cost_price ?? it.costPrice ?? matchedProd?.cost_price ?? matchedProd?.costPrice ?? 0) || 0;
-          const qty = parseInt(it.qty ?? it.quantity ?? 1) || 1;
+          const qty = parseFloat(it.qty ?? it.quantity ?? 1) || 1;
           return iAcc + (unitCost * qty);
         }, 0);
         return hAcc + hCogs;
@@ -855,7 +971,7 @@ export default function AdminApp({ currentUser, supabase }) {
           p.name.trim().toLowerCase() === (h.product_name || h.name || '').trim().toLowerCase()
         );
         const unitCost = parseFloat(h.cost_price ?? h.costPrice ?? matchedProd?.cost_price ?? 0) || 0;
-        const qty = parseInt(h.qty ?? h.quantity ?? 1) || 1;
+        const qty = parseFloat(h.qty ?? h.quantity ?? 1) || 1;
         return hAcc + (unitCost * qty);
       }
     }, 0);
@@ -871,7 +987,7 @@ export default function AdminApp({ currentUser, supabase }) {
       if (recordDebt === 0) {
         let recordTotal = parseFloat(h.total ?? h.total_amount ?? h.amount ?? h.grand_total ?? 0) || 0;
         if (recordTotal === 0 && Array.isArray(h.items) && h.items.length > 0) {
-          recordTotal = h.items.reduce((iAcc, it) => iAcc + ((parseFloat(it.price || it.unit_price) || 0) * (parseInt(it.qty || it.quantity) || 1)), 0);
+          recordTotal = h.items.reduce((iAcc, it) => iAcc + ((parseFloat(it.price || it.unit_price) || 0) * (parseFloat(it.qty || it.quantity) || 1)), 0);
         }
         const recordPaid = parseFloat(h.amount_paid ?? h.paid ?? h.paid_amount ?? 0) || 0;
         if (recordTotal > recordPaid && recordPaid > 0) {
@@ -893,28 +1009,28 @@ export default function AdminApp({ currentUser, supabase }) {
     return contextCustomers.reduce((acc, c) => acc + (c.history || []).reduce((hAcc, h) => {
       if (h.items && Array.isArray(h.items) && h.items.length > 0) {
         const item = h.items.find(i => String(i.productId || i.product_id || i.id) === String(productId));
-        return hAcc + (item ? (parseInt(item.qty || item.quantity) || 0) : 0);
+        return hAcc + (item ? (parseFloat(item.qty || item.quantity) || 0) : 0);
       } else {
         const isMatch = String(h.productId || h.product_id || '') === String(productId);
-        return hAcc + (isMatch ? (parseInt(h.qty || h.quantity) || 1) : 0);
+        return hAcc + (isMatch ? (parseFloat(h.qty || h.quantity) || 1) : 0);
       }
     }, 0), 0);
   };
 
   const getTrueInitialQty = (p) => {
-    if (p.initial_quantity !== undefined && p.initial_quantity !== null && p.initial_quantity !== '') return parseInt(p.initial_quantity);
-    return (parseInt(p.quantity) || 0) + getProductSoldQty(p.id);
+    if (p.initial_quantity !== undefined && p.initial_quantity !== null && p.initial_quantity !== '') return parseFloat(p.initial_quantity);
+    return (parseFloat(p.quantity) || 0) + getProductSoldQty(p.id);
   };
 
   const totalInventoryCost = contextProducts.reduce((acc, p) => acc + ((parseFloat(p.cost_price) || 0) * getTrueInitialQty(p)), 0);
   const totalExpectedRevenue = contextProducts.reduce((acc, p) => acc + ((parseFloat(p.price) || 0) * getTrueInitialQty(p)), 0);
-  const totalPotentialRetail = contextProducts.filter(p => !p.is_archived).reduce((acc, p) => acc + ((parseFloat(p.price) || 0) * (parseInt(p.quantity) || 0)), 0);
+  const totalPotentialRetail = contextProducts.filter(p => !p.is_archived).reduce((acc, p) => acc + ((parseFloat(p.price) || 0) * (parseFloat(p.quantity) || 0)), 0);
 
   const uniqueBatches = ['ALL', ...new Set(contextProducts.map(p => p.batch_reference).filter(Boolean))];
   const filteredProducts = contextProducts.filter(p => {
     const matchesBatch = selectedBatchFilter === 'ALL' || p.batch_reference === selectedBatchFilter;
     const matchesArchiveState = showArchived ? p.is_archived : !p.is_archived;
-    const matchesLowStock = showLowStockOnly ? (parseInt(p.quantity) || 0) <= 0 : true;
+    const matchesLowStock = showLowStockOnly ? (parseFloat(p.quantity) || 0) <= 0 : true;
     return matchesBatch && matchesArchiveState && matchesLowStock;
   });
 
@@ -931,14 +1047,14 @@ export default function AdminApp({ currentUser, supabase }) {
   const filteredExpensesTotal = filteredExpenses.reduce((acc, exp) => acc + (parseFloat(exp.amount) || 0), 0);
 
   const storefrontFilteredProducts = products.filter(p => {
-    if (p.is_archived || parseInt(p.quantity) < 1) return false;
+    if (p.is_archived || parseFloat(p.quantity) <= 0) return false;
     if (storefrontBranch === '') {
       return !p.branch_id || p.branch_id === '';
     }
     return String(p.branch_id || '') === String(storefrontBranch);
   });
 
-  const hqProductsForTransfer = products.filter(p => (!p.branch_id || p.branch_id === '') && !p.is_archived && parseInt(p.quantity) > 0);
+  const hqProductsForTransfer = products.filter(p => (!p.branch_id || p.branch_id === '') && !p.is_archived && parseFloat(p.quantity) > 0);
   const activeSelectedArray = Object.values(selectedBatchItems).filter(i => i.selected);
 
   const getBranchNameById = (branchId) => {
@@ -1208,6 +1324,7 @@ export default function AdminApp({ currentUser, supabase }) {
             handleArchiveProduct={handleArchiveProduct}
             supabase={supabase}
             verifyAdminPinBeforeAction={verifyAdminPinBeforeAction}
+            fetchProducts={fetchProducts}
             setProducts={setProducts}
           />
         )}

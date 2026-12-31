@@ -4,9 +4,18 @@ import AdminApp from './AdminApp';
 import { supabase } from './utils/supabaseClient';
 import { Lock, LogOut } from 'lucide-react';
 
+const USER_STORAGE_KEY = 'donchike_current_user';
+
 export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState(window.location.hash === '#admin');
-  const [currentUser, setCurrentUser] = useState(null);
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem(USER_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
   const [pinInput, setPinInput] = useState('');
   const [loginError, setLoginError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -37,6 +46,7 @@ export default function App() {
       } else if (!data.is_active) {
         setLoginError('Ce compte a été désactivé. Veuillez contacter un administrateur.');
       } else {
+        localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(data));
         setCurrentUser(data);
         setPinInput('');
       }
@@ -48,6 +58,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    localStorage.removeItem(USER_STORAGE_KEY);
     setCurrentUser(null);
     setPinInput('');
   };
